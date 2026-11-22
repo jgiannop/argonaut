@@ -50,6 +50,7 @@
 #if defined(Q_OS_WIN)
 #include <QSettings>
 #include <winsock2.h>
+#include <ws2ipdef.h> // before iphlpapi.h, or it leaves out the network tables (GetIfTable2)
 #include <windows.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
