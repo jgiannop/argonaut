@@ -2,6 +2,12 @@
 // preview pane: processor, memory and disk as gauges, its health (load,
 // swap, temperature, what the drives say of themselves), the space on every
 // disk, what the system is, and the network's download and upload.
+// On Linux the numbers come from /proc and /sys and the drives' health from
+// the disk service (udisksctl); on Windows from the system's own calls
+// (GetSystemTimes, GlobalMemoryStatusEx, the committed memory instead of
+// swap, the network's counters) and the drives' health from Windows'
+// storage service (Get-PhysicalDisk). Windows has no load average and lets
+// only an administrator read temperatures: those lines aren't there.
 //
 // It offers one command, "System Dashboard", in the View menu (and so in
 // the command palette). The answer is a picture it draws itself, sent as a named
@@ -41,7 +47,16 @@
 
 #include <algorithm>
 #include <cstdio>
+#if defined(Q_OS_WIN)
+#include <QSettings>
+#include <winsock2.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <psapi.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -60,7 +75,7 @@ struct Numbers
     // swap, and how warm it is (where the machine has sensors).
     double load[3] = {0, 0, 0}; // the average over 1, 5 and 15 minutes
     int cores = 1;
-    qint64 swapUsed = 0, swapTotal = 0;
+    qint64 swapUsed = 0, swapTotal = 0; // Windows: the committed memory and its limit
     double cpuTemperature = -1;     // °C; -1: no sensor
     double hottest = -1;            // the warmest sensor of all…
     QString hottestName;            // …and what it is ("nvme")
@@ -80,6 +95,7 @@ struct Drive
     qint64 size = 0;
     bool known = false;      // it has health data at all
     bool failing = false;    // the drive's own verdict, or an attribute over its limit
+    bool warning = false;    // Windows: its storage service says "Warning"
     qint64 badSectors = 0;   // a hard disk's
     int wear = -1;           // an NVMe drive's "percentage used"; -1: not told
     double temperature = -1; // °C
@@ -90,7 +106,7 @@ int levelOf(const Drive &drive)
 {
     if (drive.failing || drive.wear >= 100)
         return 2;
-    return drive.badSectors > 0 || drive.wear >= 90 ? 1 : 0;
+    return drive.warning || drive.badSectors > 0 || drive.wear >= 90 ? 1 : 0;
 }
 
 QString verdictOf(const Drive &drive)
@@ -100,6 +116,8 @@ QString verdictOf(const Drive &drive)
         return QStringLiteral("no health data");
     if (drive.failing)
         parts << QStringLiteral("FAILING: back it up now");
+    else if (drive.warning)
+        parts << QStringLiteral("Windows warns about it: back it up");
     else if (drive.badSectors > 0)
         parts << QStringLiteral("%1 bad sectors").arg(QLocale(QLocale::English).toString(drive.badSectors));
     else
@@ -165,6 +183,46 @@ QList<Drive> parseDrives(const QByteArray &dump)
     return drives;
 }
 
+#if defined(Q_OS_WIN)
+// What Windows' storage service says of the drives (`Get-PhysicalDisk` as
+// JSON: one object, or a list of them). USB sticks are left out, as the
+// removable drives without health data are on Linux.
+QList<Drive> parseWindowsDrives(const QByteArray &json)
+{
+    QList<Drive> drives;
+    const QJsonDocument document = QJsonDocument::fromJson(json);
+    const QJsonArray list = document.isArray() ? document.array() : QJsonArray{document.object()};
+    for (const QJsonValue &value : list) {
+        const QJsonObject disk = value.toObject();
+        const QJsonValue bus = disk.value(QLatin1String("BusType"));
+        if (bus.toInt(-1) == 7 || bus.toString() == QLatin1String("USB"))
+            continue;
+        Drive drive;
+        drive.model = disk.value(QLatin1String("FriendlyName")).toString().simplified().left(60);
+        drive.size = qint64(disk.value(QLatin1String("Size")).toDouble());
+        const QJsonValue health = disk.value(QLatin1String("HealthStatus")); // 0 or "Healthy", 1 "Warning", 2 "Unhealthy"
+        const QString word = health.isString() ? health.toString() : QString();
+        const int number = health.isDouble() ? health.toInt() : -1;
+        drive.known = number == 0 || number == 1 || number == 2 || word == QLatin1String("Healthy") || word == QLatin1String("Warning")
+                      || word == QLatin1String("Unhealthy");
+        drive.warning = number == 1 || word == QLatin1String("Warning");
+        drive.failing = number == 2 || word == QLatin1String("Unhealthy");
+        if (drive.size > 0)
+            drives.append(drive);
+    }
+    return drives;
+}
+#endif
+
+QList<Drive> parseDriveAnswer(const QByteArray &answer)
+{
+#if defined(Q_OS_WIN)
+    return parseWindowsDrives(answer);
+#else
+    return parseDrives(answer);
+#endif
+}
+
 // Asks the disk service now and then (it reads the drives itself only every
 // ten minutes), without waiting for it.
 class DriveAsker : public QObject
@@ -172,10 +230,17 @@ class DriveAsker : public QObject
 public:
     DriveAsker()
     {
+#if defined(Q_OS_WIN)
+        m_process.setProgram(Tools::program("ARGONAUT_POWERSHELL_PROGRAM", QStringLiteral("powershell.exe")));
+        m_process.setArguments({QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"), QStringLiteral("-Command"),
+                                QStringLiteral("Get-PhysicalDisk | Select-Object FriendlyName,Size,HealthStatus,BusType | ConvertTo-Json -Compress")});
+        m_process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) { arguments->flags |= CREATE_NO_WINDOW; });
+#else
         m_process.setProgram(Tools::program("ARGONAUT_UDISKSCTL_PROGRAM", QStringLiteral("udisksctl")));
         m_process.setArguments({QStringLiteral("dump")});
+#endif
         m_process.setStandardErrorFile(QProcess::nullDevice());
-        QObject::connect(&m_process, &QProcess::finished, this, [this] { m_drives = parseDrives(m_process.readAllStandardOutput()); });
+        QObject::connect(&m_process, &QProcess::finished, this, [this] { m_drives = parseDriveAnswer(m_process.readAllStandardOutput()); });
     }
     const QList<Drive> &drives()
     {
@@ -189,9 +254,9 @@ public:
     {
         m_process.blockSignals(true);
         m_process.start(QIODevice::ReadOnly);
-        if (!m_process.waitForFinished(4000))
+        if (!m_process.waitForFinished(8000))
             m_process.kill();
-        return parseDrives(m_process.readAllStandardOutput());
+        return parseDriveAnswer(m_process.readAllStandardOutput());
     }
 
 private:
@@ -237,6 +302,14 @@ private:
         for (const QStorageInfo &volume : QStorageInfo::mountedVolumes()) {
             const QString device = QString::fromLocal8Bit(volume.device());
             const QString path = volume.rootPath();
+#if defined(Q_OS_WIN)
+            // A drive letter of a disk (not a network share, not an empty card reader).
+            if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0 || path.startsWith(QLatin1String("//")) || seen.contains(device))
+                continue;
+            seen << device;
+            n.disks.append({QDir::toNativeSeparators(path), volume.bytesTotal() - volume.bytesFree(), volume.bytesTotal()});
+            continue;
+#endif
             if (!volume.isValid() || !volume.isReady() || volume.bytesTotal() <= 0 || !device.startsWith(QLatin1String("/dev/"))
                 || device.startsWith(QLatin1String("/dev/loop")) || volume.fileSystemType() == "squashfs" || path.startsWith(QLatin1String("/boot"))
                 || path.startsWith(QLatin1String("/snap/")) || path.startsWith(QLatin1String("/var/lib/")) || seen.contains(device))
@@ -251,6 +324,7 @@ private:
 
     // How warm: the kernel's sensors, in thousandths of a degree. The
     // processor's own sensor is told apart by its driver's name.
+#if !defined(Q_OS_WIN)
     static void readTemperatures(Numbers &n)
     {
         n.cpuTemperature = -1;
@@ -276,6 +350,56 @@ private:
         }
     }
 
+#endif
+
+#if defined(Q_OS_WIN)
+    static quint64 ticks(const FILETIME &time) { return (quint64(time.dwHighDateTime) << 32) | time.dwLowDateTime; }
+
+    void read(Numbers &n)
+    {
+        n.cores = qMax(1, QThread::idealThreadCount());
+        // Processor: the share of time not idle since the last reading (the kernel's time includes the idle time).
+        FILETIME idleTime, kernelTime, userTime;
+        if (::GetSystemTimes(&idleTime, &kernelTime, &userTime)) {
+            const quint64 total = ticks(kernelTime) + ticks(userTime);
+            const quint64 idle = ticks(idleTime);
+            if (m_cpuTotal > 0 && total > m_cpuTotal)
+                n.cpu = qBound(0.0, 1.0 - double(idle - m_cpuIdle) / double(total - m_cpuTotal), 1.0);
+            m_cpuTotal = total;
+            m_cpuIdle = idle;
+        }
+        // Memory, as Task Manager counts "in use"; and instead of swap, the
+        // committed memory against its limit (RAM and the page file):
+        // near the limit, programs can't get more.
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof memory;
+        if (::GlobalMemoryStatusEx(&memory)) {
+            n.memoryTotal = qint64(memory.ullTotalPhys);
+            n.memoryUsed = qint64(memory.ullTotalPhys - memory.ullAvailPhys);
+        }
+        PERFORMANCE_INFORMATION performance{};
+        if (::GetPerformanceInfo(&performance, sizeof performance)) {
+            n.swapTotal = qint64(performance.CommitLimit) * qint64(performance.PageSize);
+            n.swapUsed = qBound<qint64>(0, qint64(performance.CommitTotal) * qint64(performance.PageSize), n.swapTotal);
+        }
+        // Network: the real adapters (not the loopback, not the filters
+        // Windows layers over an adapter, which count the same bytes again).
+        qint64 down = 0, up = 0;
+        MIB_IF_TABLE2 *table = nullptr;
+        if (::GetIfTable2(&table) == NO_ERROR && table) {
+            for (ULONG i = 0; i < table->NumEntries; ++i) {
+                const MIB_IF_ROW2 &row = table->Table[i];
+                if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK || !row.InterfaceAndOperStatusFlags.HardwareInterface
+                    || row.InterfaceAndOperStatusFlags.FilterInterface)
+                    continue;
+                down += qint64(row.InOctets);
+                up += qint64(row.OutOctets);
+            }
+            ::FreeMibTable(table);
+        }
+        rates(n, down, up);
+    }
+#else
     void read(Numbers &n)
     {
         // How much there is to do: the load averages, against the processors there are.
@@ -324,6 +448,13 @@ private:
                 up += fields.at(8).toLongLong();
             }
         }
+        rates(n, down, up);
+    }
+#endif
+
+    // Bytes a second since the last reading, from the totals.
+    void rates(Numbers &n, qint64 down, qint64 up)
+    {
         const double seconds = m_clock.isValid() ? m_clock.restart() / 1000.0 : 0;
         if (!m_clock.isValid())
             m_clock.start();
@@ -346,6 +477,13 @@ private:
 QList<QPair<QString, QString>> systemInfo()
 {
     QString model, speed;
+#if defined(Q_OS_WIN)
+    const QSettings processor(QStringLiteral("HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), QSettings::NativeFormat);
+    model = processor.value(QStringLiteral("ProcessorNameString")).toString().simplified();
+    const int megahertz = processor.value(QStringLiteral("~MHz")).toInt();
+    if (megahertz > 0 && !model.contains(QLatin1String(" @ ")))
+        speed = QStringLiteral("%1 GHz").arg(QString::number(megahertz / 1000.0, 'f', 2));
+#endif
     QFile cpuinfo(QStringLiteral("/proc/cpuinfo"));
     if (cpuinfo.open(QIODevice::ReadOnly)) {
         const QList<QByteArray> lines = cpuinfo.readAll().split('\n');
@@ -364,7 +502,11 @@ QList<QPair<QString, QString>> systemInfo()
     QList<QPair<QString, QString>> info{
         {QStringLiteral("Hostname"), QSysInfo::machineHostName()},
         {QStringLiteral("Platform"), QSysInfo::kernelType() + QLatin1Char(' ') + QSysInfo::currentCpuArchitecture()},
+#if defined(Q_OS_WIN)
+        {QStringLiteral("System"), QSysInfo::prettyProductName()},
+#else
         {QStringLiteral("Distribution"), QSysInfo::prettyProductName()},
+#endif
         {QStringLiteral("Kernel"), QSysInfo::kernelVersion()},
         {QStringLiteral("Processor"), model},
         {QStringLiteral("Cores"), QString::number(QThread::idealThreadCount())},
@@ -389,6 +531,13 @@ struct HealthRow
 QList<HealthRow> healthRows(const Numbers &n, const QList<Drive> &drives)
 {
     QList<HealthRow> rows;
+#if defined(Q_OS_WIN)
+    // No load average on Windows; the committed memory is where swap is.
+    const double committed = n.swapTotal > 0 ? double(n.swapUsed) / double(n.swapTotal) : 0;
+    if (n.swapTotal > 0)
+        rows.append({QStringLiteral("Committed"), QStringLiteral("%1 of %2").arg(formatSize(n.swapUsed), formatSize(n.swapTotal)),
+                     committed >= 0.95 ? 2 : committed >= 0.8 ? 1 : 0});
+#else
     const double perCore = n.load[0] / n.cores;
     rows.append({QStringLiteral("Load"),
                  QStringLiteral("%1 · %2 · %3 (%4)")
@@ -399,6 +548,7 @@ QList<HealthRow> healthRows(const Numbers &n, const QList<Drive> &drives)
     rows.append({QStringLiteral("Swap"),
                  n.swapTotal > 0 ? QStringLiteral("%1 of %2").arg(formatSize(n.swapUsed), formatSize(n.swapTotal)) : QStringLiteral("none"),
                  swapShare >= 0.9 ? 2 : swapShare >= 0.5 ? 1 : 0});
+#endif
     if (n.hottest > 0) {
         const double shown = n.cpuTemperature > 0 ? n.cpuTemperature : n.hottest;
         QString text = n.cpuTemperature > 0 ? QStringLiteral("processor %1 °C").arg(qRound(n.cpuTemperature))

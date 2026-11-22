@@ -583,7 +583,7 @@ endif()
 # On Windows the program and its extensions are one folder that can be put
 # anywhere: each extension's program is beside argonaut.exe, and its
 # extension.json (in extensions/<id>/) names it by a relative path. Those
-# that only make sense on Linux (the desktop's, systemd's, /proc's) aren't built.
+# that only make sense on Linux (the desktop's, the journal's, /proc's) aren't built.
 if(WIN32)
     function(argonaut_windows_extension name id variable)
         qt_add_executable(argonaut-${name}-extension extensions/${name}/main.cpp)
@@ -600,6 +600,14 @@ if(WIN32)
     argonaut_windows_extension(command tell-claude-what-to-do ARGONAUT_COMMAND_EXTENSION_EXE)
     argonaut_windows_extension(space space-overview ARGONAUT_SPACE_EXTENSION_EXE)
     argonaut_windows_extension(install how-to-install ARGONAUT_INSTALL_EXTENSION_EXE)
+    # Services from the Service Control Manager, processes from Toolhelp, the
+    # dashboard's numbers from the system's calls.
+    argonaut_windows_extension(services running-services ARGONAUT_SERVICES_EXTENSION_EXE)
+    argonaut_windows_extension(processes running-processes ARGONAUT_PROCESSES_EXTENSION_EXE)
+    target_link_libraries(argonaut-services-extension PRIVATE advapi32 psapi)
+    target_link_libraries(argonaut-processes-extension PRIVATE advapi32 psapi)
+    argonaut_windows_extension(dashboard system-dashboard ARGONAUT_DASHBOARD_EXTENSION_EXE)
+    target_link_libraries(argonaut-dashboard-extension PRIVATE iphlpapi psapi)
 endif()
 
 # A package for other people has every feature, or isn't made: the optional
